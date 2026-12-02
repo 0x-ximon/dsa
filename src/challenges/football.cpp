@@ -7,12 +7,12 @@
 // Link: https://codeforces.com/problemset/problem/96/A
 
 int main() {
-    std::string s;
-    std::cin >> s;
+    std::string input;
+    std::cin >> input;
 
     size_t k = 1;
-    for (size_t i = 1; i < s.length(); i++) {
-        if (s[i] != s[i - 1])
+    for (size_t i = 1; i < input.length(); i++) {
+        if (input[i] != input[i - 1])
             k = 1;
         else
             k++;

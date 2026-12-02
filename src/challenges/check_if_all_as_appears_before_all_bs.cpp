@@ -1,5 +1,4 @@
 #include <string>
-#include <variant>
 
 // Code: 2124
 // Name: Check if all A's Appears Before All B's

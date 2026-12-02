@@ -7,10 +7,10 @@
 // Link: https://codeforces.com/problemset/problem/71/A
 
 int main() {
-    int n;
-    std::cin >> n;
+    int input;
+    std::cin >> input;
 
-    for (size_t i = 0; i < n; i++) {
+    for (size_t i = 0; i < input; i++) {
         std::string s;
         std::cin >> s;
 
