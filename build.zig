@@ -10,18 +10,6 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
 
-    // const exe = b.addExecutable(.{
-    //     .name = "dsa",
-    //     .root_module = b.createModule(.{
-    //         .root_source_file = b.path("src/main.zig"),
-    //         .target = target,
-    //         .optimize = optimize,
-    //         .imports = &.{
-    //             .{ .name = "lib", .module = lib },
-    //         },
-    //     }),
-    // });
-
     const tests = b.addTest(.{
         .use_llvm = true,
         .root_module = b.createModule(.{
@@ -34,15 +22,16 @@ pub fn build(b: *std.Build) void {
         }),
     });
 
-    // b.installArtifact(exe);
-    // const run_step = b.step("run", "Run the app");
-    // const run_cmd = b.addRunArtifact(exe);
+    const check = b.addExecutable(.{
+        .name = "check",
+        .root_module = lib,
+    });
 
-    // run_step.dependOn(&run_cmd.step);
-    // run_cmd.step.dependOn(b.getInstallStep());
-    // run_cmd.addPassthruArgs();
+    const run_tests = b.addRunArtifact(tests);
 
     const test_step = b.step("test", "Run tests");
-    const run_tests = b.addRunArtifact(tests);
+    const check_step = b.step("check", "Check compilation");
+
     test_step.dependOn(&run_tests.step);
+    check_step.dependOn(&check.step);
 }

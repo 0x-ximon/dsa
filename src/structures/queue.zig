@@ -40,7 +40,7 @@ pub fn Queue(comptime T: type, comptime N: usize, comptime V: Variant) type {
 
         /// Frees the Dynamic buffer. No-op for Sized or empty queues.
         pub fn deinit(self: *Self, allocator: mem.Allocator) void {
-            if (self.* == .dynamic and (self.dynamic.head != null and self.dynamic.tail != null))
+            if (self.* == .dynamic and !self.empty())
                 allocator.free(self.dynamic.data);
         }
 

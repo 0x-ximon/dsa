@@ -44,7 +44,7 @@ pub fn Stack(comptime T: type, comptime N: usize, comptime V: Variant) type {
 
         /// Frees the Dynamic buffer. No-op for Sized or empty stacks.
         pub fn deinit(self: *Self, allocator: mem.Allocator) void {
-            if (self.* == .dynamic and self.dynamic.cursor != null)
+            if (self.* == .dynamic and !self.empty())
                 allocator.free(self.dynamic.data);
         }
 
