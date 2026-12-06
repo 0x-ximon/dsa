@@ -89,6 +89,8 @@ class Solution {
     }
 };
 
+void print(std::vector<bool>& result);
+
 int main() {
     Solution solution;
     std::vector<std::vector<int>> restrictions;
@@ -100,27 +102,22 @@ int main() {
     restrictions = {{0, 1}};
     requests = {{0, 2}, {2, 1}};
     result = solution.friendRequests(n, restrictions, requests);
-
-    std::print("[");
-    for (size_t i = 0; i < result.size(); i++)
-        std::print("{}{}", i ? ", " : "", static_cast<bool>(result[i]));
-    std::println("]\n");
+    print(result);
 
     n = 3;
     restrictions = {{0, 1}};
     requests = {{1, 2}, {0, 2}};
     result = solution.friendRequests(n, restrictions, requests);
-
-    std::print("[");
-    for (size_t i = 0; i < result.size(); i++)
-        std::print("{}{}", i ? ", " : "", static_cast<bool>(result[i]));
-    std::println("]\n");
+    print(result);
 
     n = 5;
     restrictions = {{0, 1}, {1, 2}, {2, 3}};
     requests = {{0, 4}, {1, 2}, {3, 1}, {3, 4}};
     result = solution.friendRequests(n, restrictions, requests);
+    print(result);
+}
 
+void print(std::vector<bool>& result) {
     std::print("[");
     for (size_t i = 0; i < result.size(); i++)
         std::print("{}{}", i ? ", " : "", static_cast<bool>(result[i]));
