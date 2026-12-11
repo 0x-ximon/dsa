@@ -2,8 +2,6 @@
 #include <unordered_map>
 #include <vector>
 
-// STATUS: The Algorithm Works but Fails on Time.
-
 // Code: 2076
 // Name: Process Restricted Friend Requests
 // Link: https://leetcode.com/problems/process-restricted-friend-requests

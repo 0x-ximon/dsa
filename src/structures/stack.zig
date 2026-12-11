@@ -2,30 +2,30 @@ const std = @import("std");
 const mem = std.mem;
 const testing = std.testing;
 
-/// `sized`: fixed inline array, never allocates.
+/// `static`: fixed inline array, never allocates.
 /// `dynamic`: heap buffer that grows and shrinks.
-const Variant = enum { sized, dynamic };
+const Variant = enum { static, dynamic };
 
-/// A LIFO stack of `T`. `N` is the capacity for `.sized`, or the initial
+/// A LIFO stack of `T`. `N` is the capacity for `.static`, or the initial
 /// capacity for `.dynamic` (`0` means `4`).
 ///
 /// `deinit` frees only the Dynamic buffer; the caller owns the stack itself.
 pub fn Stack(comptime T: type, comptime N: usize, comptime V: Variant) type {
-    return union(Variant) {
+    return struct {
         const Self = @This();
 
-        sized: Sized,
-        dynamic: Dynamic,
+        cursor: ?usize,
+        data: Data,
 
-        /// `cursor` is the index of the top item, or `null` when empty.
-        const Sized = struct { cursor: ?usize, data: [N]T };
-
-        /// `cursor` is the index of the top item, or `null` when empty.
-        /// `data.len` is the capacity, not the item count.
-        const Dynamic = struct { cursor: ?usize, data: []T };
+        const Data = union(Variant) {
+            // Backing array of elements
+            static: [N]T,
+            // Backing slice of elements
+            dynamic: []T,
+        };
 
         const Errors = error{
-            /// `add` on a full Sized stack.
+            /// `add` on a full Static stack.
             Overflow,
             /// `pop` on an empty stack.
             Underflow,
@@ -33,112 +33,102 @@ pub fn Stack(comptime T: type, comptime N: usize, comptime V: Variant) type {
             MissingAllocator,
         };
 
-        /// Creates an empty stack. `default` fills the Sized array and is
+        /// Creates an empty stack. `default` fills the Static array and is
         /// ignored for Dynamic, which allocates on the first `add`.
         pub fn init(default: T) Self {
-            return switch (V) {
-                .sized => .{ .sized = .{ .cursor = null, .data = @splat(default) } },
-                .dynamic => .{ .dynamic = .{ .cursor = null, .data = &.{} } },
-            };
+            return .{ .cursor = null, .data = switch (V) {
+                .static => .{ .static = @splat(default) },
+                .dynamic => .{ .dynamic = &.{} },
+            } };
         }
 
-        /// Frees the Dynamic buffer. No-op for Sized or empty stacks.
+        /// Frees the Dynamic buffer. No-op for Static or empty stacks.
         pub fn deinit(self: *Self, allocator: mem.Allocator) void {
-            if (self.* == .dynamic and !self.empty())
-                allocator.free(self.dynamic.data);
+            if (self.data == .dynamic) allocator.free(self.data.dynamic);
         }
 
-        /// Pushes `value`. Sized ignores `allocator` and returns `Overflow`
+        /// Pushes `value`. Static ignores `allocator` and returns `Overflow`
         /// when full. Dynamic doubles its capacity when full.
         pub fn add(self: *Self, allocator: ?mem.Allocator, value: T) !void {
-            switch (self.*) {
-                .sized => |*stack| {
-                    if (self.full()) return Errors.Overflow;
-                    if (self.empty()) {
-                        stack.data[0] = value;
-                        stack.cursor = 0;
-                        return;
-                    }
-
-                    const cursor = stack.cursor orelse unreachable;
-                    stack.data[cursor + 1] = value;
-                    stack.cursor.? += 1;
-                },
-
-                .dynamic => |*stack| {
-                    if (self.empty()) {
+            if (self.empty()) {
+                return switch (self.data) {
+                    .static => {
+                        self.data.static[0] = value;
+                        self.cursor = 0;
+                    },
+                    .dynamic => {
                         if (allocator == null) return Errors.MissingAllocator;
                         const data = try allocator.?.alloc(T, if (N == 0) 4 else N);
-                        allocator.?.free(stack.data);
+                        allocator.?.free(self.data.dynamic);
 
-                        data[0] = value;
-                        stack.cursor = 0;
-                        stack.data = data;
-                        return;
-                    }
-
-                    if (self.full()) {
-                        if (allocator == null) return Errors.MissingAllocator;
-                        const n = stack.data.len;
-                        const data = try allocator.?.alloc(T, n * 2);
-                        @memmove(data[0..n], stack.data);
-
-                        allocator.?.free(stack.data);
-                        stack.data = data;
-                    }
-
-                    const cursor = stack.cursor orelse unreachable;
-                    stack.data[cursor + 1] = value;
-                    stack.cursor.? += 1;
-                },
+                        self.data.dynamic = data;
+                        self.data.dynamic[0] = value;
+                        self.cursor = 0;
+                    },
+                };
             }
+
+            if (self.full()) {
+                switch (self.data) {
+                    .static => return Errors.Overflow,
+                    .dynamic => {
+                        if (allocator == null) return Errors.MissingAllocator;
+                        const n = self.len();
+                        const data = try allocator.?.alloc(T, n * 2);
+
+                        @memmove(data[0..n], self.data.dynamic);
+                        allocator.?.free(self.data.dynamic);
+                        self.data.dynamic = data;
+                    },
+                }
+            }
+
+            const cursor = (self.cursor orelse unreachable) + 1;
+            switch (self.data) {
+                .static => self.data.static[cursor] = value,
+                .dynamic => self.data.dynamic[cursor] = value,
+            }
+
+            self.cursor.? += 1;
         }
 
         /// Removes and returns the top item, or `Underflow` if empty.
         /// Dynamic halves its capacity when under 25% full, which needs
         /// a non-null `allocator`.
         pub fn pop(self: *Self, allocator: ?mem.Allocator) !T {
+            if (self.empty()) return Errors.Underflow;
             var result: ?T = null;
 
-            switch (self.*) {
-                .sized => |*stack| {
-                    if (self.empty()) return Errors.Underflow;
-                    const cursor = stack.cursor orelse unreachable;
+            const cursor = self.cursor orelse unreachable;
+            switch (self.data) {
+                .static => result = self.data.static[cursor],
+                .dynamic => result = self.data.dynamic[cursor],
+            }
 
-                    result = stack.data[cursor];
-                    switch (cursor) {
-                        0 => stack.cursor = null,
-                        else => stack.cursor.? -= 1,
+            if (cursor == 0) {
+                if (self.data == .dynamic) {
+                    if (allocator == null) return Errors.MissingAllocator;
+                    allocator.?.free(self.data.dynamic);
+                    self.data.dynamic = &.{};
+                }
+
+                self.cursor = null;
+            } else {
+                if (self.data == .dynamic) {
+                    if (self.len() < @divTrunc(self.cap(), 4)) {
+                        if (allocator == null) return Errors.MissingAllocator;
+                        const n = @divTrunc(self.cap(), 2);
+                        const data = try allocator.?.alloc(T, n);
+
+                        const k = self.len();
+                        @memmove(data[0..k], self.data.dynamic[0..k]);
+
+                        allocator.?.free(self.data.dynamic);
+                        self.data.dynamic = data;
                     }
-                },
+                }
 
-                .dynamic => |*stack| {
-                    if (self.empty()) return Errors.Underflow;
-                    const cursor = stack.cursor orelse unreachable;
-
-                    result = stack.data[cursor];
-                    switch (cursor) {
-                        0 => {
-                            if (allocator == null) return Errors.MissingAllocator;
-                            allocator.?.free(stack.data);
-                            stack.cursor = null;
-                            stack.data = &.{};
-                        },
-                        else => {
-                            if (stack.cursor.? < @divTrunc(stack.data.len, 4)) {
-                                if (allocator == null) return Errors.MissingAllocator;
-                                const n = @divTrunc(stack.data.len, 2);
-                                const data = try allocator.?.alloc(T, n);
-                                @memmove(data[0..self.len()], stack.data[0..self.len()]);
-
-                                allocator.?.free(stack.data);
-                                stack.data = data;
-                            }
-
-                            stack.cursor.? -= 1;
-                        },
-                    }
-                },
+                self.cursor.? -= 1;
             }
 
             return result orelse unreachable;
@@ -146,36 +136,24 @@ pub fn Stack(comptime T: type, comptime N: usize, comptime V: Variant) type {
 
         /// Returns the top item without removing it, or `null` if empty.
         pub fn top(self: *Self) ?T {
-            switch (self.*) {
-                .sized => |stack| {
-                    if (stack.cursor) |cursor|
-                        return stack.data[cursor]
-                    else
-                        return null;
-                },
-
-                .dynamic => |stack| {
-                    if (stack.cursor) |cursor|
-                        return stack.data[cursor]
-                    else
-                        return null;
-                },
-            }
+            const cursor = self.cursor orelse return null;
+            return switch (self.data) {
+                .static => self.data.static[cursor],
+                .dynamic => self.data.dynamic[cursor],
+            };
         }
 
         /// Returns the length of the stack
         pub fn len(self: *Self) usize {
-            switch (self.*) {
-                .sized => return (self.sized.cursor orelse return 0) + 1,
-                .dynamic => return (self.dynamic.cursor orelse return 0) + 1,
-            }
+            const cursor = self.cursor orelse return 0;
+            return cursor + 1;
         }
 
         /// Returns the capacity of the stack
         pub fn cap(self: *Self) usize {
-            switch (self.*) {
-                .sized => return self.sized.data.len,
-                .dynamic => return self.dynamic.data.len,
+            switch (self.data) {
+                .static => return self.data.static.len,
+                .dynamic => return self.data.dynamic.len,
             }
         }
 
@@ -186,10 +164,7 @@ pub fn Stack(comptime T: type, comptime N: usize, comptime V: Variant) type {
 
         /// Checks if the stack is full
         pub fn full(self: *Self) bool {
-            switch (self.*) {
-                .sized => return self.len() == self.sized.data.len,
-                .dynamic => return self.len() == self.dynamic.data.len,
-            }
+            return self.len() == self.cap();
         }
     };
 }
@@ -199,12 +174,12 @@ const Context = struct {
 
     const N = 16;
     const T = u8;
-    const S = Stack(T, N, .sized);
+    const S = Stack(T, N, .static);
     const D = Stack(T, N, .dynamic);
     const E = S.Errors;
 };
 
-fn testSizedStack(_: Context, smith: *testing.Smith) !void {
+fn testStaticStack(_: Context, smith: *testing.Smith) !void {
     var oracle: [Context.N]Context.T = mem.zeroes([Context.N]Context.T);
     var stack: Context.S = .init(0);
     var cursor: ?usize = null;
@@ -258,7 +233,7 @@ fn testSizedStack(_: Context, smith: *testing.Smith) !void {
         }
 
         const expected = oracle;
-        const actual = stack.sized.data;
+        const actual = stack.data.static;
 
         try testing.expectEqual(expected.len, actual.len);
         try testing.expectEqualSlices(Context.T, &expected, &actual);
@@ -303,15 +278,15 @@ fn testDynamicStack(_: Context, smith: *testing.Smith) !void {
         }
 
         const expected = oracle.items;
-        const actual = stack.dynamic.data;
-        const n = if (stack.dynamic.cursor) |c| c + 1 else 0;
+        const actual = stack.data.dynamic;
+        const n = if (stack.cursor) |c| c + 1 else 0;
 
         try testing.expectEqualSlices(Context.T, expected[0..n], actual[0..n]);
     }
 }
 
-test "Stack: Sized Fuzz" {
-    try testing.fuzz(Context{}, testSizedStack, .{});
+test "Stack: Static Fuzz" {
+    try testing.fuzz(Context{}, testStaticStack, .{});
 }
 
 test "Stack: Dynamic Fuzz" {

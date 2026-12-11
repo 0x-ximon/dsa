@@ -2,26 +2,31 @@ const std = @import("std");
 const mem = std.mem;
 const testing = std.testing;
 
-/// `sized`: fixed inline array, never allocates.
+/// `static`: fixed inline array, never allocates.
 /// `dynamic`: heap buffer that grows and shrinks.
-const Variant = enum { sized, dynamic };
+const Variant = enum { static, dynamic };
 
-/// A FIFO queue of `T`. `N` is the capacity for `.sized`, or the initial
+/// A FIFO queue of `T`. `N` is the capacity for `.static`, or the initial
 /// capacity for `.dynamic` (`0` means `4`).
 ///
 /// `deinit` frees only the Dynamic buffer; the caller owns the queue itself.
 pub fn Queue(comptime T: type, comptime N: usize, comptime V: Variant) type {
-    return union(Variant) {
+    return struct {
         const Self = @This();
 
-        sized: Sized,
-        dynamic: Dynamic,
+        head: ?usize,
+        tail: ?usize,
+        data: Data,
 
-        const Sized = struct { head: ?usize, tail: ?usize, data: [N]T };
-        const Dynamic = struct { head: ?usize, tail: ?usize, data: []T };
+        const Data = union(Variant) {
+            // Backing array of elements
+            static: [N]T,
+            // Backing slice of elements
+            dynamic: []T,
+        };
 
         const Errors = error{
-            /// `add` on a full Sized queue.
+            /// `add` on a full static queue.
             Overflow,
             /// `pop` on an empty queue.
             Underflow,
@@ -29,207 +34,167 @@ pub fn Queue(comptime T: type, comptime N: usize, comptime V: Variant) type {
             MissingAllocator,
         };
 
-        /// Creates an empty queue. `default` fills the Sized array and is
+        /// Creates an empty queue. `default` fills the Static array and is
         /// ignored for Dynamic, which allocates on the first `add`.
         pub fn init(default: T) Self {
-            return switch (V) {
-                .sized => .{ .sized = .{ .head = null, .tail = null, .data = @splat(default) } },
-                .dynamic => .{ .dynamic = .{ .head = null, .tail = null, .data = &.{} } },
-            };
+            return .{ .head = null, .tail = null, .data = switch (V) {
+                .static => .{ .static = @splat(default) },
+                .dynamic => .{ .dynamic = &.{} },
+            } };
         }
 
-        /// Frees the Dynamic buffer. No-op for Sized or empty queues.
+        /// Frees the Dynamic buffer. No-op for Static or empty queues.
         pub fn deinit(self: *Self, allocator: mem.Allocator) void {
-            if (self.* == .dynamic and !self.empty())
-                allocator.free(self.dynamic.data);
+            if (self.data == .dynamic) allocator.free(self.data.dynamic);
         }
 
-        /// Pushes `value`. Sized ignores `allocator` and returns `Overflow`
+        /// Pushes `value`. Static ignores `allocator` and returns `Overflow`
         /// when full. Dynamic doubles its capacity when full.
         pub fn add(self: *Self, allocator: ?mem.Allocator, value: T) !void {
-            switch (self.*) {
-                .sized => |*queue| {
-                    if (self.full()) return Errors.Overflow;
-                    if (self.empty()) {
-                        queue.data[0] = value;
-                        queue.head = 0;
-                        queue.tail = 0;
-                        return;
-                    }
-
-                    const tail = queue.tail orelse unreachable;
-                    const cursor = (tail + 1) % queue.data.len;
-                    queue.data[cursor] = value;
-                    queue.tail.? += 1;
-                },
-
-                .dynamic => |*queue| {
-                    if (self.empty()) {
+            if (self.empty()) {
+                return switch (self.data) {
+                    .static => {
+                        self.data.static[0] = value;
+                        self.head = 0;
+                        self.tail = 0;
+                    },
+                    .dynamic => {
                         if (allocator == null) return Errors.MissingAllocator;
                         const data = try allocator.?.alloc(T, if (N == 0) 4 else N);
-                        allocator.?.free(queue.data);
+                        allocator.?.free(self.data.dynamic);
 
-                        data[0] = value;
-                        queue.head = 0;
-                        queue.tail = 0;
-                        queue.data = data;
-                        return;
-                    }
+                        self.data.dynamic = data;
+                        self.data.dynamic[0] = value;
+                        self.head = 0;
+                        self.tail = 0;
+                    },
+                };
+            }
 
-                    if (self.full()) {
+            if (self.full()) {
+                switch (self.data) {
+                    .static => return Errors.Overflow,
+                    .dynamic => {
                         if (allocator == null) return Errors.MissingAllocator;
                         const n = self.len();
                         const data = try allocator.?.alloc(T, n * 2);
 
                         for (0..n) |i| {
-                            const cursor = (queue.head orelse unreachable) + i;
-                            data[i] = queue.data[cursor % queue.data.len];
+                            const cursor = (self.head orelse unreachable) + i;
+                            data[i] = self.data.dynamic[cursor % self.cap()];
                         }
 
-                        allocator.?.free(queue.data);
-                        queue.data = data;
-                        queue.head = 0;
-                        queue.tail = n - 1;
-                    }
-
-                    const tail = queue.tail orelse unreachable;
-                    const cursor = (tail + 1) % queue.data.len;
-                    queue.data[cursor] = value;
-                    queue.tail.? += 1;
-                },
+                        allocator.?.free(self.data.dynamic);
+                        self.data.dynamic = data;
+                        self.head = 0;
+                        self.tail = n - 1;
+                    },
+                }
             }
+
+            const tail = self.tail orelse unreachable;
+            const cursor = (tail + 1) % self.cap();
+
+            switch (self.data) {
+                .static => self.data.static[cursor] = value,
+                .dynamic => self.data.dynamic[cursor] = value,
+            }
+
+            self.tail.? += 1;
         }
 
         /// Removes and returns the first item, or `Underflow` if empty.
         /// Dynamic halves its capacity when under 25% full, which needs
         /// a non-null `allocator`.
         pub fn pop(self: *Self, allocator: ?mem.Allocator) !T {
+            if (self.empty()) return Errors.Underflow;
             var result: ?T = null;
 
-            switch (self.*) {
-                .sized => |*queue| {
-                    if (self.empty()) return Errors.Underflow;
-                    const head = queue.head orelse unreachable;
-                    const tail = queue.tail orelse unreachable;
-                    const cursor = head % queue.data.len;
+            const head = self.head orelse unreachable;
+            const tail = self.tail orelse unreachable;
 
-                    result = queue.data[cursor];
-                    switch (head == tail) {
-                        true => {
-                            queue.head = null;
-                            queue.tail = null;
-                        },
-                        false => {
-                            queue.head.? += 1;
-                        },
+            const cursor = head % self.cap();
+            switch (self.data) {
+                .static => result = self.data.static[cursor],
+                .dynamic => result = self.data.dynamic[cursor],
+            }
+
+            if (head == tail) {
+                if (self.data == .dynamic) {
+                    if (allocator == null) return Errors.MissingAllocator;
+                    allocator.?.free(self.data.dynamic);
+                    self.data.dynamic = &.{};
+                }
+
+                self.head = null;
+                self.tail = null;
+            } else {
+                if (self.data == .dynamic) {
+                    if (self.len() < @divTrunc(self.cap(), 4)) {
+                        if (allocator == null) return Errors.MissingAllocator;
+                        const n = @divTrunc(self.cap(), 2);
+                        const data = try allocator.?.alloc(T, n);
+                        const count = self.len();
+
+                        for (0..count) |i| {
+                            const c = (self.head orelse unreachable) + i;
+                            data[i] = self.data.dynamic[c % self.cap()];
+                        }
+
+                        allocator.?.free(self.data.dynamic);
+                        self.data.dynamic = data;
+                        self.head = 0;
+                        self.tail = count - 1;
                     }
-                },
+                }
 
-                .dynamic => |*queue| {
-                    if (self.empty()) return Errors.Underflow;
-                    const head = queue.head orelse unreachable;
-                    const tail = queue.tail orelse unreachable;
-                    const cursor = head % queue.data.len;
-
-                    result = queue.data[cursor];
-                    switch (head == tail) {
-                        true => {
-                            if (allocator == null) return Errors.MissingAllocator;
-                            allocator.?.free(queue.data);
-                            queue.head = null;
-                            queue.tail = null;
-                            queue.data = &.{};
-                        },
-                        false => {
-                            if (self.len() < @divTrunc(queue.data.len, 4)) {
-                                if (allocator == null) return Errors.MissingAllocator;
-                                const n = @divTrunc(queue.data.len, 2);
-                                const data = try allocator.?.alloc(T, n);
-                                const count = self.len();
-
-                                for (0..count) |i| {
-                                    const c = (queue.head orelse unreachable) + i;
-                                    data[i] = queue.data[c % queue.data.len];
-                                }
-
-                                allocator.?.free(queue.data);
-                                queue.data = data;
-                                queue.head = 0;
-                                queue.tail = count - 1;
-                            }
-
-                            queue.head.? += 1;
-                        },
-                    }
-                },
+                self.head.? += 1;
             }
 
             return result orelse unreachable;
         }
 
         /// Returns the first item without removing it, or `null` if empty.
-        pub fn front(self: *Self) ?T {
-            switch (self.*) {
-                .sized => {
-                    const head = self.sized.head orelse return null;
-                    return self.sized.data[head % self.sized.data.len];
-                },
-                .dynamic => {
-                    const head = self.dynamic.head orelse return null;
-                    return self.dynamic.data[head % self.dynamic.data.len];
-                },
-            }
+        pub fn front(self: Self) ?T {
+            const head = self.head orelse return null;
+            return switch (self.data) {
+                .static => self.data.static[head % self.cap()],
+                .dynamic => self.data.dynamic[head % self.cap()],
+            };
         }
 
-        /// Returns the first item without removing it, or `null` if empty.
-        pub fn back(self: *Self) ?T {
-            switch (self.*) {
-                .sized => {
-                    const tail = self.sized.tail orelse return null;
-                    return self.sized.data[tail % self.sized.data.len];
-                },
-                .dynamic => {
-                    const tail = self.dynamic.tail orelse return null;
-                    return self.dynamic.data[tail % self.dynamic.data.len];
-                },
-            }
+        /// Returns the last item without removing it, or `null` if empty.
+        pub fn back(self: Self) ?T {
+            const tail = self.tail orelse return null;
+            return switch (self.data) {
+                .static => self.data.static[tail % self.cap()],
+                .dynamic => self.data.dynamic[tail % self.cap()],
+            };
         }
 
         /// Returns the height of the queue
-        pub fn len(self: *Self) usize {
-            switch (self.*) {
-                .sized => {
-                    const head = self.sized.head orelse return 0;
-                    const tail = self.sized.tail orelse return 0;
-                    return (tail - head) + 1;
-                },
-                .dynamic => {
-                    const head = self.dynamic.head orelse return 0;
-                    const tail = self.dynamic.tail orelse return 0;
-                    return (tail - head) + 1;
-                },
-            }
+        pub fn len(self: Self) usize {
+            const head = self.head orelse return 0;
+            const tail = self.tail orelse return 0;
+            return (tail - head) + 1;
         }
 
         /// Returns the capacity of the queue
-        pub fn cap(self: *Self) usize {
-            switch (self.*) {
-                .sized => return self.sized.data.len,
-                .dynamic => return self.dynamic.data.len,
+        pub fn cap(self: Self) usize {
+            switch (self.data) {
+                .static => return self.data.static.len,
+                .dynamic => return self.data.dynamic.len,
             }
         }
 
         /// Checks if the queue is empty
-        pub fn empty(self: *Self) bool {
+        pub fn empty(self: Self) bool {
             return self.len() == 0;
         }
 
         /// Checks if the queue is full
-        pub fn full(self: *Self) bool {
-            switch (self.*) {
-                .sized => return self.len() == self.sized.data.len,
-                .dynamic => return self.len() == self.dynamic.data.len,
-            }
+        pub fn full(self: Self) bool {
+            return self.len() == self.cap();
         }
     };
 }
@@ -239,12 +204,12 @@ const Context = struct {
 
     const N = 16;
     const T = u8;
-    const S = Queue(T, N, .sized);
+    const S = Queue(T, N, .static);
     const D = Queue(T, N, .dynamic);
     const E = S.Errors;
 };
 
-fn testSizedQueue(_: Context, smith: *testing.Smith) !void {
+fn testStaticQueue(_: Context, smith: *testing.Smith) !void {
     const allocator = testing.allocator;
 
     var oracle: std.Deque(Context.T) = try .initCapacity(allocator, Context.N);
@@ -308,8 +273,8 @@ fn testSizedQueue(_: Context, smith: *testing.Smith) !void {
 
         var j: usize = 0;
         for (0..n) |k| {
-            const head = queue.sized.head orelse 0;
-            actual[j] = queue.sized.data[(head + k) % queue.sized.data.len];
+            const head = queue.head orelse 0;
+            actual[j] = queue.data.static[(head + k) % queue.cap()];
             j += 1;
         }
 
@@ -381,16 +346,16 @@ fn testDynamicQueue(_: Context, smith: *testing.Smith) !void {
 
     var j: usize = 0;
     for (0..n) |k| {
-        const head = queue.dynamic.head orelse 0;
-        actual[j] = queue.dynamic.data[(head + k) % queue.dynamic.data.len];
+        const head = queue.head orelse 0;
+        actual[j] = queue.data.dynamic[(head + k) % queue.cap()];
         j += 1;
     }
 
     try testing.expectEqualSlices(Context.T, expected, actual);
 }
 
-test "Queue: Sized Fuzz" {
-    try testing.fuzz(Context{}, testSizedQueue, .{});
+test "Queue: Static Fuzz" {
+    try testing.fuzz(Context{}, testStaticQueue, .{});
 }
 
 test "Queue: Dynamic Fuzz" {
